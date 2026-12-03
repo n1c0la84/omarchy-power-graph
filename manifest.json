@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "nicola.power-graph",
   "name": "Power Graph",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "nicola",
   "license": "MIT",
   "description": "Hardware-agnostic live wattage readout and interactive per-process power consumption graph for Omarchy.",

@@ -105,7 +105,7 @@ def format_bucket_top(bucket_rows):
 
 def aggregate_points(rows, live, now_ts, bucket_sec, time_fmt):
     merged = list(rows)
-    if live.get("has_battery") and live.get("watts") is not None:
+    if live.get("has_power") and live.get("watts") is not None:
         if not merged or (now_ts - merged[-1]["ts"]) > 30:
             merged.append({
                 "ts": now_ts,
@@ -116,7 +116,7 @@ def aggregate_points(rows, live, now_ts, bucket_sec, time_fmt):
                 "cap": float(live["capacity"]) if live["capacity"] is not None else None,
                 "bright": float(live["brightness_pct"]) if live["brightness_pct"] is not None else None,
                 "cpu": None,
-                "gpu": None,
+                "gpu": live.get("gpu_pct"),
                 "top": "",
             })
 
@@ -210,7 +210,7 @@ def build_payload(arg="6h", now_ts=None):
     rows = read_drain_rows(now - window_sec)
     points = aggregate_points(rows, live, now, bucket_sec, time_fmt)
 
-    disc_vals = [r["w_avg"] for r in rows if r["status"] == "Discharging"]
+    disc_vals = [r["w_avg"] for r in rows if r["status"] in ("Discharging", "Desktop")]
     all_vals = [r["w_avg"] for r in rows] if rows else [p["w_avg"] for p in points]
     peak_vals = [p["w_max"] for p in points]
 
@@ -231,7 +231,7 @@ def build_payload(arg="6h", now_ts=None):
         "range": arg,
         "live": live,
         "summary": summary,
-        "last_sleep": read_last_sleep(),
+        "last_sleep": read_last_sleep() if live.get("has_battery") else None,
         "points": points,
     }
 

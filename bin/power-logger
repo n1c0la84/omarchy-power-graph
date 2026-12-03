@@ -138,7 +138,9 @@ def collect_minute(step=5.0, window=60.0):
         mhz = cpu_avg_mhz()
         if mhz is not None:
             mhzs.append(mhz)
-        gpu = pc.read_gpu_pct()
+        gpu = live.get("gpu_pct")
+        if gpu is None:
+            gpu = pc.read_gpu_pct()
         if gpu is not None:
             gpus.append(gpu)
 
@@ -200,7 +202,7 @@ def main():
     step = max(1.0, float(os.environ.get("POWER_GRAPH_STEP", "5")))
     window = max(step, float(os.environ.get("POWER_GRAPH_WINDOW", "60")))
 
-    if not pc.read_live()["has_battery"]:
+    if not pc.read_live()["has_power"]:
         return
 
     while _running:

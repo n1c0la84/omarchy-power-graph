@@ -4,9 +4,12 @@ import csv
 import datetime as dt
 import importlib.machinery
 import importlib.util
+import json
 import os
+import stat
 import sys
 import tempfile
+import time
 import unittest
 
 BIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin"))
@@ -32,19 +35,26 @@ class PowerGraphTestBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.sysfs = os.path.join(self.tmp.name, "power_supply")
+        self.hwmon = os.path.join(self.tmp.name, "hwmon")
+        self.powercap = os.path.join(self.tmp.name, "powercap")
+        self.runtime = os.path.join(self.tmp.name, "runtime")
         self.backlight = os.path.join(self.tmp.name, "backlight")
         self.drm = os.path.join(self.tmp.name, "drm")
         self.state = os.path.join(self.tmp.name, "state")
         self.extra_drain = os.path.join(self.tmp.name, "extra_drain")
         self.extra_sleep = os.path.join(self.tmp.name, "extra_sleep.csv")
-        os.makedirs(self.sysfs)
-        os.makedirs(self.backlight)
-        os.makedirs(self.drm)
-        os.makedirs(self.state)
+        self.fake_nvidia_smi = os.path.join(self.tmp.name, "no-nvidia-smi")
+        for d in (self.sysfs, self.hwmon, self.powercap, self.runtime, self.backlight, self.drm, self.state):
+            os.makedirs(d)
 
         self._old_env = {}
         overrides = {
             "POWER_GRAPH_SYSFS": self.sysfs,
+            "POWER_GRAPH_HWMON": self.hwmon,
+            "POWER_GRAPH_POWERCAP": self.powercap,
+            "XDG_RUNTIME_DIR": self.runtime,
+            "POWER_GRAPH_NVIDIA_SMI": self.fake_nvidia_smi,
+            "POWER_GRAPH_NO_SLEEP": "1",
             "POWER_GRAPH_BACKLIGHT": self.backlight,
             "POWER_GRAPH_DRM": self.drm,
             "POWER_GRAPH_STATE_DIR": self.state,
@@ -77,6 +87,15 @@ class PowerGraphTestBase(unittest.TestCase):
             f.write(str(cur) + "\n")
         with open(os.path.join(d, "max_brightness"), "w", encoding="utf-8") as f:
             f.write(str(mx) + "\n")
+
+    def write_hwmon(self, idx, name, attrs):
+        d = os.path.join(self.hwmon, idx)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "name"), "w", encoding="utf-8") as f:
+            f.write(name + "\n")
+        for k, v in attrs.items():
+            with open(os.path.join(d, k), "w", encoding="utf-8") as f:
+                f.write(str(v) + "\n")
 
 
 class TestHardwareDetection(PowerGraphTestBase):
@@ -153,11 +172,72 @@ class TestHardwareDetection(PowerGraphTestBase):
         self.assertEqual(live["watts"], 7.5)
         self.assertEqual(live["capacity"], 70)
 
-    def test_desktop_without_battery(self):
+    def test_desktop_without_battery_or_sensors(self):
         self.write_battery("AC", {"type": "Mains", "online": "1"})
         live = pc.read_live()
+        self.assertFalse(live["has_power"])
         self.assertFalse(live["has_battery"])
+        self.assertEqual(live["mode"], "none")
         self.assertIsNone(live["watts"])
+
+    def test_desktop_apple_macsmc_system_total(self):
+        self.write_hwmon("hwmon2", "macsmc_hwmon", {
+            "power1_label": "System Total",
+            "power1_input": "12400000",
+        })
+        live = pc.read_live()
+        self.assertTrue(live["has_power"])
+        self.assertFalse(live["has_battery"])
+        self.assertEqual(live["mode"], "desktop")
+        self.assertEqual(live["status"], "Desktop")
+        self.assertEqual(live["source"], "System Total")
+        self.assertEqual(live["watts"], 12.4)
+        self.assertIsNone(live["cpu_w"])
+        self.assertIsNone(live["gpu_w"])
+
+    def test_desktop_amd_zenpower_plus_amdgpu(self):
+        self.write_hwmon("hwmon1", "zenpower", {
+            "power1_label": "SVI2_P_Core",
+            "power1_input": "22500000",
+            "power2_label": "SVI2_P_SoC",
+            "power2_input": "11500000",
+        })
+        self.write_hwmon("hwmon2", "amdgpu", {
+            "power1_average": "18500000",
+        })
+        live = pc.read_live()
+        self.assertTrue(live["has_power"])
+        self.assertFalse(live["has_battery"])
+        self.assertEqual(live["source"], "CPU+GPU")
+        self.assertEqual(live["cpu_w"], 34.0)
+        self.assertEqual(live["gpu_w"], 18.5)
+        self.assertEqual(live["watts"], 52.5)
+
+    def test_desktop_rapl_wrap_plus_nvidia_smi(self):
+        rapl_dir = os.path.join(self.powercap, "intel-rapl:0")
+        os.makedirs(rapl_dir)
+        max_range = 100_000_000
+        with open(os.path.join(rapl_dir, "max_energy_range_uj"), "w", encoding="utf-8") as f:
+            f.write(str(max_range) + "\n")
+        # Wrapped from 95_000_000 -> 15_000_000 = 20_000_000 uJ over 1.0s => 20.0 W
+        with open(os.path.join(rapl_dir, "energy_uj"), "w", encoding="utf-8") as f:
+            f.write("15000000\n")
+        with open(pc._rapl_state_path(), "w", encoding="utf-8") as f:
+            json.dump({"ts": time.monotonic() - 1.0, "energy_uj": 95_000_000}, f)
+
+        smi_path = os.path.join(self.tmp.name, "nvidia-smi")
+        with open(smi_path, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho '25.50, 42'\n")
+        os.chmod(smi_path, stat.S_IRWXU)
+        os.environ["POWER_GRAPH_NVIDIA_SMI"] = smi_path
+
+        live = pc.read_live()
+        self.assertTrue(live["has_power"])
+        self.assertEqual(live["source"], "CPU+GPU")
+        self.assertAlmostEqual(live["cpu_w"], 20.0, delta=0.5)
+        self.assertEqual(live["gpu_w"], 25.5)
+        self.assertEqual(live["gpu_pct"], 42)
+        self.assertAlmostEqual(live["watts"], 45.5, delta=0.5)
 
 
 class TestHistoryAndSafety(PowerGraphTestBase):

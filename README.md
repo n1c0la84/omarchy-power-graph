@@ -5,11 +5,14 @@ graph widget for the Omarchy shell.
 
 ## Features
 
-- **Hardware-agnostic sysfs discovery:** scans `/sys/class/power_supply/*`
-  for internal batteries (`scope != Device`), supporting `power_now` (most x86
-  ACPI laptops), `current_now * voltage_now` (ARM, Qualcomm Snapdragon, Apple
-  Silicon `macsmc`), and multi-battery setups (`BAT0 + BAT1`). Automatically
-  hides itself on desktop machines with no battery.
+- **Hardware-agnostic sysfs & desktop sensor discovery:** scans
+  `/sys/class/power_supply/*` for internal batteries (`scope != Device`),
+  supporting `power_now` (most x86 ACPI laptops), `current_now * voltage_now`
+  (ARM, Qualcomm Snapdragon, Apple Silicon `macsmc`), and multi-battery setups
+  (`BAT0 + BAT1`). On desktops with no battery, automatically falls back to
+  total-system `hwmon` sensors (`macsmc_hwmon` / `System Total` / `PSTR`) or
+  CPU + GPU sensors (`zenpower`/`amd_energy`/`coretemp`/Intel RAPL + `amdgpu`/
+  `nvidia-smi`). Only hides if no battery and no power sensor exist.
 - **Built-in background logger (`bin/power-logger`):** starts automatically
   with the widget (singleton via `flock`), samples every 5 s, writes one minute
   summary to `~/.local/state/omarchy-power-graph/drain-YYYY-MM.csv`, and

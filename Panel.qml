@@ -19,9 +19,10 @@ Panel {
   readonly property string loggerScript: binDir + "/power-logger"
   readonly property var ranges: ["1h", "6h", "24h", "7d"]
 
+  property bool hasPower: true
   property bool hasBattery: true
   property string range: "6h"
-  property var live: ({ has_battery: true, status: "Unknown", watts: null, signed_watts: null, voltage_v: null, current_a: null, capacity: null, brightness_pct: null })
+  property var live: ({ has_power: true, has_battery: true, mode: "battery", source: "", status: "Unknown", watts: null, signed_watts: null, cpu_w: null, gpu_w: null, gpu_pct: null, voltage_v: null, current_a: null, capacity: null, brightness_pct: null })
   property var summary: ({ avg_w: null, all_avg_w: null, min_w: null, max_w: null, samples: 0, y_max: 15 })
   property var lastSleep: null
   property var points: []
@@ -41,16 +42,17 @@ Panel {
   }
 
   readonly property string barWattsLabel: {
-    if (!root.hasBattery || live.watts === null || live.watts === undefined) return "—"
-    if (live.status === "Full" || live.status === "Not charging") return strings.t("bar.ac")
+    if (!root.hasPower || live.watts === null || live.watts === undefined) return "—"
+    if (root.hasBattery && (live.status === "Full" || live.status === "Not charging")) return strings.t("bar.ac")
     var decimals = live.watts >= 10 ? 0 : 1
     var txt = Commons.I18n.formatNumber(live.watts, decimals) + "W"
-    return live.status === "Charging" ? "+" + txt : txt
+    return (root.hasBattery && live.status === "Charging") ? "+" + txt : txt
   }
 
   function localizedStatus(raw) {
     if (raw === "Discharging") return strings.t("status.discharging")
     if (raw === "Charging") return strings.t("status.charging")
+    if (raw === "Desktop") return strings.t("status.desktop")
     if (raw === "Full") return strings.t("status.full")
     if (raw === "Not charging") return strings.t("status.notCharging")
     return strings.t("status.unknown")
@@ -66,32 +68,20 @@ Panel {
     return Commons.I18n.formatNumber(Math.round(Number(v))) + "%"
   }
 
-  function parseLiveLine(raw) {
-    var line = String(raw || "").trim()
-    if (!line || line === "NONE") {
-      root.hasBattery = false
-      if (root.opened) Qt.callLater(function() { root.close() })
-      return
+  function parseLiveJson(raw) {
+    try {
+      var parsed = JSON.parse(raw)
+      if (!parsed || !parsed.live) return
+      root.live = parsed.live
+      root.hasPower = parsed.live.has_power === true
+      root.hasBattery = parsed.live.has_battery === true
+      if (!root.hasPower && root.opened) Qt.callLater(function() { root.close() })
+    } catch (e) {
     }
-    var parts = line.split("|")
-    if (parts.length < 4) return
-    var status = parts[0] || "Unknown"
-    var uw = parseFloat(parts[1])
-    var vol = parseFloat(parts[2])
-    var cap = parseFloat(parts[3])
-    root.hasBattery = true
-    var watts = (!isNaN(uw)) ? Math.round(uw / 1e4) / 100 : null
-    root.live = Object.assign({}, root.live, {
-      has_battery: true,
-      status: status,
-      watts: watts,
-      voltage_v: (!isNaN(vol) && vol > 0) ? Math.round(vol / 1e4) / 100 : root.live.voltage_v,
-      capacity: !isNaN(cap) ? Math.round(cap) : root.live.capacity
-    })
   }
 
   function refreshHistory() {
-    if (!root.hasBattery) return
+    if (!root.hasPower) return
     if (historyProc.running) historyProc.running = false
     historyProc.command = ["python3", root.dataScript, root.range]
     historyProc.running = true
@@ -121,6 +111,7 @@ Panel {
       var parsed = JSON.parse(raw)
       if (parsed.live) {
         root.live = parsed.live
+        root.hasPower = parsed.live.has_power === true
         root.hasBattery = parsed.live.has_battery === true
       }
       if (parsed.summary) root.summary = parsed.summary
@@ -139,17 +130,17 @@ Panel {
   ShellIpc {
     target: "nicola.power-graph"
 
-    function open() { if (root.hasBattery) root.open() }
+    function open() { if (root.hasPower) root.open() }
     function close() { root.close() }
-    function show() { if (root.hasBattery) root.open() }
+    function show() { if (root.hasPower) root.open() }
     function hide() { root.close() }
-    function toggle() { if (root.hasBattery) root.toggle() }
+    function toggle() { if (root.hasPower) root.toggle() }
     function refresh() { root.refreshAll() }
   }
 
   onOpenedChanged: {
     if (opened) {
-      if (!hasBattery) {
+      if (!hasPower) {
         Qt.callLater(function() { root.close() })
         return
       }
@@ -163,48 +154,29 @@ Panel {
     }
   }
 
-  visible: hasBattery
-  implicitWidth: hasBattery ? button.implicitWidth : 0
-  implicitHeight: hasBattery ? button.implicitHeight : 0
+  visible: hasPower
+  implicitWidth: hasPower ? button.implicitWidth : 0
+  implicitHeight: hasPower ? button.implicitHeight : 0
 
   Process {
     id: loggerProc
     command: ["python3", root.loggerScript]
-    running: root.hasBattery
+    running: root.hasPower
   }
 
   Timer {
     interval: 30000
-    running: root.hasBattery && !loggerProc.running
+    running: root.hasPower && !loggerProc.running
     repeat: true
     onTriggered: loggerProc.running = true
   }
 
   Process {
     id: liveProc
-    command: [
-      "sh", "-c",
-      "tot=0; have=0; st=Unknown; vsum=0; vcnt=0; cnum=0; cden=0; " +
-      "for d in /sys/class/power_supply/*; do " +
-      "  [ -r \"$d/type\" ] && [ \"$(cat \"$d/type\" 2>/dev/null)\" = Battery ] || continue; " +
-      "  [ \"$(cat \"$d/present\" 2>/dev/null)\" = 0 ] && continue; " +
-      "  [ \"$(cat \"$d/scope\" 2>/dev/null)\" = Device ] && continue; " +
-      "  have=1; s=$(cat \"$d/status\" 2>/dev/null); " +
-      "  if [ \"$s\" = Charging ]; then st=Charging; " +
-      "  elif [ \"$s\" = Discharging ] && [ \"$st\" != Charging ]; then st=Discharging; " +
-      "  elif [ \"$st\" = Unknown ] && [ -n \"$s\" ]; then st=$s; fi; " +
-      "  v=$(cat \"$d/voltage_now\" 2>/dev/null); " +
-      "  if [ -r \"$d/power_now\" ]; then p=$(cat \"$d/power_now\" 2>/dev/null); tot=$((tot + ${p#-})); " +
-      "  elif [ -r \"$d/current_now\" ] && [ -n \"$v\" ]; then c=$(cat \"$d/current_now\" 2>/dev/null); tot=$((tot + (${c#-} * v) / 1000000)); fi; " +
-      "  if [ -n \"$v\" ]; then vsum=$((vsum + v)); vcnt=$((vcnt + 1)); fi; " +
-      "  cap=$(cat \"$d/capacity\" 2>/dev/null); " +
-      "  if [ -n \"$cap\" ]; then w=$(cat \"$d/energy_full\" \"$d/charge_full\" 2>/dev/null | head -1); w=${w:-1}; cnum=$((cnum + cap * w)); cden=$((cden + w)); fi; " +
-      "done; " +
-      "if [ \"$have\" = 0 ]; then echo NONE; else vavg=$((vcnt > 0 ? vsum / vcnt : 0)); cavg=$((cden > 0 ? cnum / cden : 0)); printf '%s|%s|%s|%s\\n' \"$st\" \"$tot\" \"$vavg\" \"$cavg\"; fi"
-    ]
+    command: ["python3", root.dataScript, "--live"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.parseLiveLine(text)
+      onStreamFinished: root.parseLiveJson(text)
     }
   }
 
@@ -227,7 +199,7 @@ Panel {
 
   Timer {
     interval: 20000
-    running: root.opened && root.hasBattery
+    running: root.opened && root.hasPower
     repeat: true
     onTriggered: root.refreshHistory()
   }
@@ -241,7 +213,7 @@ Panel {
     slotSize: Style.bar.iconSlot * (!vertical ? 2.5 : 1)
     tooltipText: ""
     onPressed: function(b) {
-      if (!root.hasBattery) return
+      if (!root.hasPower) return
       if (b === Qt.RightButton) root.refreshAll()
       else root.toggle()
     }
@@ -252,7 +224,7 @@ Panel {
     anchorItem: button
     owner: root
     bar: root.bar
-    open: root.opened && root.hasBattery
+    open: root.opened && root.hasPower
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(480))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
@@ -291,10 +263,10 @@ Panel {
               textFormat: Text.PlainText
               text: {
                 if (root.live.watts === null || root.live.watts === undefined) return "—"
-                var prefix = root.live.status === "Charging" ? "+" : ""
+                var prefix = (root.hasBattery && root.live.status === "Charging") ? "+" : ""
                 return prefix + Commons.I18n.formatNumber(root.live.watts, 1) + " W"
               }
-              color: root.live.status === "Charging" ? root.accent : root.fg
+              color: (root.hasBattery && root.live.status === "Charging") ? root.accent : root.fg
               font.family: root.fontFamily
               font.pixelSize: Style.font.displayLarge
               font.bold: true
@@ -303,6 +275,16 @@ Panel {
             Text {
               textFormat: Text.PlainText
               text: {
+                if (!root.hasBattery) {
+                  var dParts = [String(root.live.source || strings.t("status.desktop")).toUpperCase()]
+                  if (root.live.cpu_w !== null && root.live.cpu_w !== undefined) {
+                    dParts.push("CPU " + Commons.I18n.formatNumber(root.live.cpu_w, 1) + "W")
+                  }
+                  if (root.live.gpu_w !== null && root.live.gpu_w !== undefined) {
+                    dParts.push("GPU " + Commons.I18n.formatNumber(root.live.gpu_w, 1) + "W")
+                  }
+                  return dParts.join(" · ")
+                }
                 var parts = [root.localizedStatus(root.live.status).toUpperCase()]
                 if (root.live.capacity !== null && root.live.capacity !== undefined) {
                   parts.push(root.fmtPct(root.live.capacity))
@@ -605,7 +587,8 @@ Panel {
                     .arg(root.fmtW(root.summary.min_w))
                     .arg(root.fmtW(root.summary.max_w))
                 }
-                return p.label + " · " + root.localizedStatus(p.status) + " · " + root.fmtPct(p.cap)
+                var capPart = (p.cap !== null && p.cap !== undefined) ? (" · " + root.fmtPct(p.cap)) : ""
+                return p.label + " · " + root.localizedStatus(p.status) + capPart
                   + " — " + root.fmtW(p.w_avg)
                   + " (" + Commons.I18n.formatNumber(p.w_min, 1) + "–" + Commons.I18n.formatNumber(p.w_max, 1) + ")"
               }
@@ -621,7 +604,7 @@ Panel {
               textFormat: Text.PlainText
               text: {
                 var p = root.hoveredPoint
-                if (!p) return strings.t("panel.hint")
+                if (!p) return root.hasBattery ? strings.t("panel.hint") : strings.t("panel.hintDesktop")
                 var bits = []
                 if (p.cpu !== null && p.cpu !== undefined) bits.push(strings.t("panel.cpu").arg(Commons.I18n.formatNumber(Math.round(p.cpu))))
                 if (p.gpu !== null && p.gpu !== undefined) bits.push(strings.t("panel.gpu").arg(Commons.I18n.formatNumber(Math.round(p.gpu))))
@@ -648,25 +631,41 @@ Panel {
           Column {
             width: (parent.width - parent.spacing) / 2
             spacing: Style.spacing.labelGap
-            InfoPair { label: strings.t("panel.batteryAvg").arg(root.range); value: root.fmtW(root.summary.avg_w) }
+            InfoPair { label: (root.hasBattery ? strings.t("panel.batteryAvg") : strings.t("panel.avg")).arg(root.range); value: root.fmtW(root.summary.avg_w) }
             InfoPair { label: strings.t("panel.peak").arg(root.range); value: root.fmtW(root.summary.max_w) }
           }
 
           Column {
             width: (parent.width - parent.spacing) / 2
             spacing: Style.spacing.labelGap
-            InfoPair { label: strings.t("panel.brightness"); value: root.fmtPct(root.live.brightness_pct) }
             InfoPair {
-              label: strings.t("panel.lastSleep")
+              label: root.hasBattery ? strings.t("panel.brightness") : strings.t("panel.source")
+              value: root.hasBattery ? root.fmtPct(root.live.brightness_pct) : (root.live.source || "—")
+            }
+            InfoPair {
+              visible: root.hasBattery || root.live.cpu_w !== null || root.live.gpu_w !== null || root.live.brightness_pct !== null || root.live.gpu_pct !== null
+              label: {
+                if (root.hasBattery) return strings.t("panel.lastSleep")
+                if (root.live.cpu_w !== null || root.live.gpu_w !== null) return strings.t("panel.cpuGpu")
+                if (root.live.brightness_pct !== null) return strings.t("panel.brightness")
+                return "GPU"
+              }
               value: {
-                if (!root.lastSleep) return "—"
-                var s = root.fmtW(root.lastSleep.watts)
-                if (root.lastSleep.cxsd_pct !== null && root.lastSleep.cxsd_pct !== undefined) {
-                  s += " (" + Commons.I18n.formatNumber(Math.round(root.lastSleep.cxsd_pct)) + "%)"
-                } else if (root.lastSleep.mins) {
-                  s += " (" + Commons.I18n.formatNumber(root.lastSleep.mins) + "m)"
+                if (root.hasBattery) {
+                  if (!root.lastSleep) return "—"
+                  var s = root.fmtW(root.lastSleep.watts)
+                  if (root.lastSleep.cxsd_pct !== null && root.lastSleep.cxsd_pct !== undefined) {
+                    s += " (" + Commons.I18n.formatNumber(Math.round(root.lastSleep.cxsd_pct)) + "%)"
+                  } else if (root.lastSleep.mins) {
+                    s += " (" + Commons.I18n.formatNumber(root.lastSleep.mins) + "m)"
+                  }
+                  return s
                 }
-                return s
+                if (root.live.cpu_w !== null || root.live.gpu_w !== null) {
+                  return root.fmtW(root.live.cpu_w, 1) + " / " + root.fmtW(root.live.gpu_w, 1)
+                }
+                if (root.live.brightness_pct !== null) return root.fmtPct(root.live.brightness_pct)
+                return root.fmtPct(root.live.gpu_pct)
               }
             }
           }
