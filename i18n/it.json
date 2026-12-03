@@ -1,0 +1,22 @@
+{
+  "bar.ac": "AC",
+  "panel.noSamples": "Nessun campione in questo intervallo",
+  "panel.waiting": "In attesa di campioni di consumo",
+  "panel.summary": "Media %1 · Min %2 · Max %3",
+  "panel.hint": "Passa sul grafico per CPU/GPU/top processi · ←/→ periodo · tratteggio = carica",
+  "panel.livePoint": "Lettura sysfs live",
+  "panel.batteryAvg": "Media batteria (%1)",
+  "panel.peak": "Picco (%1)",
+  "panel.brightness": "Luminosità",
+  "panel.lastSleep": "Ultimo sleep",
+  "panel.cpu": "CPU %1%",
+  "panel.gpu": "GPU %1%",
+  "panel.bright": "Lum. %1%",
+  "panel.top": "Top: %1",
+  "panel.voltage": "%1V",
+  "status.discharging": "In scarica",
+  "status.charging": "In carica",
+  "status.full": "Carica",
+  "status.notCharging": "In attesa",
+  "status.unknown": "Sconosciuto"
+}

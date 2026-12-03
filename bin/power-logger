@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Lightweight hardware-agnostic background wattage & sleep drain logger."""
+
+import csv
+import datetime as dt
+import fcntl
+import glob
+import os
+import signal
+import sys
+import time
+from collections import defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import power_common as pc
+
+DRAIN_FIELDS = [
+    "time", "status", "w_avg", "w_min", "w_max", "capacity",
+    "brightness_pct", "cpu_pct", "cpu_mhz", "gpu_pct", "top",
+]
+SLEEP_FIELDS = ["start", "minutes", "watts"]
+HZ = os.sysconf("SC_CLK_TCK")
+
+_running = True
+
+
+def _stop_handler(_signum, _frame):
+    global _running
+    _running = False
+
+
+def acquire_lock():
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp"
+    lock_path = os.path.join(runtime_dir, f"omarchy-power-graph-logger-{os.getuid()}.lock")
+    fd = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fd.close()
+        return None
+    fd.write(str(os.getpid()))
+    fd.flush()
+    return fd
+
+
+def cpu_total():
+    line = pc.read_text("/proc/stat").split("\n", 1)[0]
+    parts = [int(x) for x in line.split()[1:]]
+    idle = parts[3] + parts[4]
+    return sum(parts) - idle, sum(parts)
+
+
+def read_procs():
+    out = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        s = pc.read_text(f"/proc/{p}/stat")
+        if not s:
+            continue
+        r = s.rfind(")")
+        l = s.find("(")
+        if r <= l:
+            continue
+        comm = pc.sanitize_name(s[l + 1:r])
+        fields = s[r + 2:].split()
+        if len(fields) > 12 and comm:
+            out[p] = (comm, int(fields[11]) + int(fields[12]))
+    return out
+
+
+def cpu_avg_mhz():
+    paths = sorted(glob.glob("/sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq"))
+    vals = [v for v in (pc.read_int(p) for p in paths) if v is not None]
+    return round(sum(vals) / len(vals) / 1000) if vals else None
+
+
+def append_csv(path, fields, row):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    new_file = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        if new_file:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def record_sleep_if_needed(prev_snap, cur_snap):
+    """Detect suspend intervals from wall vs monotonic clock skew and log Wh drop."""
+    if not prev_snap or not cur_snap:
+        return
+    wall_dt = cur_snap["wall"] - prev_snap["wall"]
+    mono_dt = cur_snap["mono"] - prev_snap["mono"]
+    skew_s = wall_dt - mono_dt
+    if skew_s <= 120:
+        return
+    if prev_snap["status"] != "Discharging" or cur_snap["status"] != "Discharging":
+        return
+    e0 = prev_snap["energy_uwh"]
+    e1 = cur_snap["energy_uwh"]
+    if e0 is None or e1 is None or e0 <= e1:
+        return
+    sleep_w = round(((e0 - e1) / 1e6) / (skew_s / 3600.0), 2)
+    if sleep_w < 0 or sleep_w > 25:
+        return
+    start_iso = dt.datetime.fromtimestamp(prev_snap["wall"]).isoformat(timespec="seconds")
+    sleep_path = os.path.join(pc.state_dir(), "sleep.csv")
+    append_csv(sleep_path, SLEEP_FIELDS, {
+        "start": start_iso,
+        "minutes": round(skew_s / 60),
+        "watts": sleep_w,
+    })
+
+
+def collect_minute(step=5.0, window=60.0):
+    p0, c0 = read_procs(), cpu_total()
+    t0_mono, t0_wall = time.monotonic(), time.time()
+    prev_snap = None
+    ws, mhzs, gpus, statuses = [], [], [], []
+    last_live = None
+
+    while _running:
+        live = pc.read_live()
+        cur_snap = {
+            "wall": time.time(),
+            "mono": time.monotonic(),
+            "status": live["status"],
+            "energy_uwh": live["energy_uwh"],
+        }
+        if prev_snap is not None:
+            record_sleep_if_needed(prev_snap, cur_snap)
+        prev_snap = cur_snap
+        last_live = live
+
+        if live["watts"] is not None:
+            ws.append(live["watts"])
+        statuses.append(live["status"])
+        mhz = cpu_avg_mhz()
+        if mhz is not None:
+            mhzs.append(mhz)
+        gpu = pc.read_gpu_pct()
+        if gpu is not None:
+            gpus.append(gpu)
+
+        left = (t0_mono + window) - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(step, left))
+
+    if not _running or not ws:
+        return None
+    mono_el = time.monotonic() - t0_mono
+    wall_el = time.time() - t0_wall
+    if wall_el - mono_el > 15:
+        return None
+
+    p1, c1 = read_procs(), cpu_total()
+    d_all = max(1, c1[1] - c0[1])
+    cpu_pct = round(100.0 * max(0, c1[0] - c0[0]) / d_all)
+
+    use = defaultdict(int)
+    for pid, (comm, ticks) in p1.items():
+        if pid in p0 and p0[pid][0] == comm:
+            use[comm] += max(0, ticks - p0[pid][1])
+        elif pid not in p0:
+            use[comm] += max(0, ticks)
+    top_items = sorted(use.items(), key=lambda kv: -kv[1])[:3]
+    top_str = "|".join(
+        f"{name}:{round(100.0 * t / max(1e-3, mono_el * HZ))}"
+        for name, t in top_items
+        if t > 0
+    )
+
+    status = "Charging" if "Charging" in statuses else (
+        "Discharging" if "Discharging" in statuses else (statuses[-1] if statuses else "Unknown")
+    )
+    return {
+        "time": dt.datetime.now().isoformat(timespec="seconds"),
+        "status": status,
+        "w_avg": round(sum(ws) / len(ws), 2),
+        "w_min": round(min(ws), 2),
+        "w_max": round(max(ws), 2),
+        "capacity": last_live["capacity"] if last_live and last_live["capacity"] is not None else "",
+        "brightness_pct": last_live["brightness_pct"] if last_live and last_live["brightness_pct"] is not None else "",
+        "cpu_pct": cpu_pct,
+        "cpu_mhz": round(sum(mhzs) / len(mhzs)) if mhzs else "",
+        "gpu_pct": round(sum(gpus) / len(gpus)) if gpus else "",
+        "top": top_str,
+    }
+
+
+def main():
+    signal.signal(signal.SIGTERM, _stop_handler)
+    signal.signal(signal.SIGINT, _stop_handler)
+
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        return
+
+    step = max(1.0, float(os.environ.get("POWER_GRAPH_STEP", "5")))
+    window = max(step, float(os.environ.get("POWER_GRAPH_WINDOW", "60")))
+
+    if not pc.read_live()["has_battery"]:
+        return
+
+    while _running:
+        row = collect_minute(step=step, window=window)
+        if row is not None:
+            month_file = os.path.join(
+                pc.state_dir(), f"drain-{dt.datetime.now():%Y-%m}.csv"
+            )
+            append_csv(month_file, DRAIN_FIELDS, row)
+
+
+if __name__ == "__main__":
+    main()

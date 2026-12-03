@@ -1,0 +1,22 @@
+{
+  "bar.ac": "AC",
+  "panel.noSamples": "No samples in this range",
+  "panel.waiting": "Waiting for power samples",
+  "panel.summary": "Avg %1 · Min %2 · Max %3",
+  "panel.hint": "Hover graph for CPU/GPU/top processes · ←/→ range · dashed = charging",
+  "panel.livePoint": "Live sysfs readout",
+  "panel.batteryAvg": "Battery avg (%1)",
+  "panel.peak": "Peak (%1)",
+  "panel.brightness": "Brightness",
+  "panel.lastSleep": "Last sleep",
+  "panel.cpu": "CPU %1%",
+  "panel.gpu": "GPU %1%",
+  "panel.bright": "Bright %1%",
+  "panel.top": "Top: %1",
+  "panel.voltage": "%1V",
+  "status.discharging": "Discharging",
+  "status.charging": "Charging",
+  "status.full": "Full",
+  "status.notCharging": "Not charging",
+  "status.unknown": "Unknown"
+}
